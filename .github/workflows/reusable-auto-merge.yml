@@ -1,0 +1,83 @@
+name: Reusable — Auto-Merge PR & Trigger Deploy
+
+on:
+  workflow_call:
+    inputs:
+      deploy_workflow:
+        type: string
+        default: "deploy.yml"
+      trigger_deploy:
+        type: boolean
+        default: true
+      merge_method:
+        type: string
+        default: "squash"
+      delete_branch:
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  auto-merge:
+    name: Auto-merge PR & dispatch deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge PR if all required checks passed and dispatch deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          MERGE_METHOD: ${{ inputs.merge_method }}
+          DELETE_BRANCH: ${{ inputs.delete_branch }}
+          TRIGGER_DEPLOY: ${{ inputs.trigger_deploy }}
+          DEPLOY_WORKFLOW: ${{ inputs.deploy_workflow }}
+        run: |
+          set -euo pipefail
+
+          # Resolve open PR matching this head commit SHA targeting main
+          PR_JSON="$(gh pr list --repo "$REPO" --state open --base main --json number,isDraft,headRefOid,headRefName \
+            --jq "[.[] | select(.headRefOid == \"${HEAD_SHA}\")][0] // empty")"
+
+          if [ -z "$PR_JSON" ]; then
+            echo "No open PR targeting main matches ${HEAD_SHA}. Skipping."
+            exit 0
+          fi
+
+          PR_NUM="$(printf '%s' "$PR_JSON" | jq -r '.number')"
+          IS_DRAFT="$(printf '%s' "$PR_JSON" | jq -r '.isDraft')"
+
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "PR #${PR_NUM} is a draft. Skipping auto-merge."
+            exit 0
+          fi
+
+          # Verify Require Linked Issue check passed on this head SHA
+          REQ_CONCLUSION="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&per_page=50" \
+            --jq '[.workflow_runs[] | select(.name == "Require Linked Issue")] | sort_by(.created_at) | last | .conclusion // "missing"')"
+          echo "PR #${PR_NUM} Require Linked Issue conclusion: ${REQ_CONCLUSION}"
+          if [ "$REQ_CONCLUSION" != "success" ]; then
+            echo "Require Linked Issue has not succeeded (${REQ_CONCLUSION}). Skipping auto-merge."
+            exit 0
+          fi
+
+          # Build merge flags
+          MERGE_FLAG="--${MERGE_METHOD}"
+          EXTRA_ARGS=()
+          if [ "$DELETE_BRANCH" = "true" ]; then
+            EXTRA_ARGS+=(--delete-branch)
+          fi
+
+          echo "Auto-merging PR #${PR_NUM} (${MERGE_FLAG})..."
+          gh pr merge "$PR_NUM" --repo "$REPO" "$MERGE_FLAG" "${EXTRA_ARGS[@]}"
+
+          # GITHUB_TOKEN merges do not trigger push/workflow_run events on main,
+          # so explicitly dispatch deploy.yml on main after merge completes.
+          if [ "$TRIGGER_DEPLOY" = "true" ]; then
+            echo "Dispatching ${DEPLOY_WORKFLOW} on main..."
+            gh workflow run "$DEPLOY_WORKFLOW" --repo "$REPO" --ref main
+          fi
