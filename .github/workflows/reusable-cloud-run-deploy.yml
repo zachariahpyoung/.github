@@ -1,0 +1,168 @@
+name: Reusable — Cloud Run Canary Deploy
+
+on:
+  workflow_call:
+    inputs:
+      image_tag:
+        type: string
+        required: true
+      project_id:
+        type: string
+        required: true
+      region:
+        type: string
+        default: "us-central1"
+      ar_registry:
+        type: string
+        default: "us-central1-docker.pkg.dev"
+      ar_repo:
+        type: string
+        default: "cloud-run-source-deploy"
+      service_name:
+        type: string
+        required: true
+      wif_provider:
+        type: string
+        required: true
+      deployer_sa:
+        type: string
+        required: true
+      extra_deploy_args:
+        type: string
+        default: ""
+      smoke_check_mode:
+        type: string
+        default: "basic"
+      deploy_firebase:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Canary, Smoke Test & Promote
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      IMAGE_URI: ${{ inputs.ar_registry }}/${{ inputs.project_id }}/${{ inputs.ar_repo }}/${{ inputs.service_name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.image_tag }}
+
+      - name: Authenticate to Google Cloud (WIF)
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ inputs.wif_provider }}
+          service_account: ${{ inputs.deployer_sa }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker auth for Artifact Registry
+        run: gcloud auth configure-docker "${{ inputs.ar_registry }}" --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push canary container image (SHA tag only, no attestations)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.IMAGE_URI }}:${{ inputs.image_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy canary revision (--no-traffic --tag=canary)
+        id: canary
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          gcloud run deploy "${{ inputs.service_name }}" \
+            --project="${{ inputs.project_id }}" \
+            --region="${{ inputs.region }}" \
+            --image="${{ env.IMAGE_URI }}:${{ inputs.image_tag }}" \
+            ${{ inputs.extra_deploy_args }} \
+            --no-traffic \
+            --tag=canary \
+            --quiet
+
+          CANARY_URL=$(gcloud run services describe "${{ inputs.service_name }}" \
+            --project="${{ inputs.project_id }}" \
+            --region="${{ inputs.region }}" \
+            --format="json(status.traffic)" \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print(next((t.get('url','') for t in d.get('status',{}).get('traffic',[]) if t.get('tag')=='canary'), ''))")
+          if [ -z "$CANARY_URL" ]; then
+            echo "ERROR: Could not resolve canary revision URL"
+            exit 1
+          fi
+          echo "url=${CANARY_URL}" >> "$GITHUB_OUTPUT"
+          echo "Canary URL: ${CANARY_URL}"
+
+      - name: Canary smoke checks (before traffic shift)
+        run: |
+          set -euo pipefail
+          TARGET="${{ steps.canary.outputs.url }}"
+          if [ "${{ inputs.smoke_check_mode }}" = "mcp" ]; then
+            echo "Checking OAuth protected resource metadata on canary..."
+            curl -fsSL "${TARGET}/.well-known/oauth-protected-resource" | grep -q "scopes_supported"
+
+            echo "Checking /api/mcp unauthenticated GET returns 401 on canary..."
+            MCP_CODE=$(curl -sS -o /dev/null -w "%{http_code}" -H "Accept: text/event-stream" "${TARGET}/api/mcp")
+            echo "  /api/mcp status: $MCP_CODE"
+            test "$MCP_CODE" -eq 401
+
+            echo "Checking /api/admin/permissions unauthenticated returns 401 on canary..."
+            ADMIN_CODE=$(curl -sS -o /dev/null -w "%{http_code}" "${TARGET}/api/admin/permissions")
+            echo "  /api/admin/permissions status: $ADMIN_CODE"
+            test "$ADMIN_CODE" -eq 401
+
+            echo "Checking security headers on canary / ..."
+            HEADERS=$(curl -sSI "${TARGET}/" | tr -d '\r')
+            echo "$HEADERS" | grep -iq "^x-frame-options: DENY"
+            echo "$HEADERS" | grep -iq "^x-content-type-options: nosniff"
+            echo "$HEADERS" | grep -iq "^content-security-policy:"
+            if echo "$HEADERS" | grep -iq "^x-powered-by:"; then
+              echo "ERROR: x-powered-by header must not be present"
+              exit 1
+            fi
+          else
+            HTTP_CODE=$(curl -sS -o /dev/null -w "%{http_code}" "${TARGET}/")
+            echo "Canary / status: ${HTTP_CODE}"
+            test "$HTTP_CODE" -ge 200 -a "$HTTP_CODE" -lt 400
+          fi
+          echo "Canary smoke checks passed!"
+
+      - name: Shift 100% traffic to verified canary revision
+        run: |
+          gcloud run services update-traffic "${{ inputs.service_name }}" \
+            --project="${{ inputs.project_id }}" \
+            --region="${{ inputs.region }}" \
+            --to-latest \
+            --quiet
+
+      - name: Deploy Firestore Rules & Firebase Hosting
+        if: inputs.deploy_firebase
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+        run: |
+          npx --yes firebase-tools@latest deploy \
+            --project="${{ inputs.project_id }}" \
+            --only firestore:rules,hosting \
+            --non-interactive
+
+      - name: Promote :latest after traffic shift & Hosting deploy succeed
+        run: |
+          docker buildx imagetools create -t "${{ env.IMAGE_URI }}:latest" "${{ env.IMAGE_URI }}:${{ inputs.image_tag }}"
+          echo "Promoted :latest -> ${{ inputs.image_tag }}"

@@ -1,0 +1,33 @@
+name: Reusable — Require Linked Issue
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check-issue-link:
+    name: Require linked GitHub Issue on PRs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check PR body and commits for issue reference
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          COMMITS_URL: ${{ github.event.pull_request.commits_url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if printf '%s' "$PR_BODY" | grep -qiE '\b(fixes|closes|resolves) #[0-9]+'; then
+            echo "Found issue link in PR description."
+            exit 0
+          fi
+
+          COMMIT_MSGS="$(gh api "$COMMITS_URL" --jq '.[].commit.message' 2>/dev/null || true)"
+          if printf '%s' "$COMMIT_MSGS" | grep -qiE '\b(fixes|closes|resolves) #[0-9]+'; then
+            echo "Found issue link in PR commit message(s)."
+            exit 0
+          fi
+
+          echo "::error::Pull requests must reference a GitHub Issue using 'Fixes #<N>', 'Closes #<N>', or 'Resolves #<N>' in the PR description or commit message."
+          exit 1
