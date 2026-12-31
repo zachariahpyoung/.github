@@ -19,6 +19,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  issues: write
   actions: write
 
 jobs:
@@ -65,6 +66,15 @@ jobs:
             exit 0
           fi
 
+          # Capture PR body & commit messages before merge so we can close linked issues
+          # even if GitHub's native auto-close misses a commit-only or truncated reference.
+          PR_LINK_TEXT="$(gh pr view "$PR_NUM" --repo "$REPO" --json body,title,commits \
+            --jq '[.title, .body, (.commits[].messageHeadline // ""), (.commits[].messageBody // "")] | join("\n")')"
+          CLOSE_ISSUES="$(printf '%s\n' "$PR_LINK_TEXT" \
+            | grep -oiE '(fix(e[sd])?|close[sd]?|resolve[sd]?)[[:space:]]+#[0-9]+' \
+            | grep -oE '[0-9]+' \
+            | sort -u || true)"
+
           # Build merge flags
           MERGE_FLAG="--${MERGE_METHOD}"
           EXTRA_ARGS=()
@@ -74,6 +84,19 @@ jobs:
 
           echo "Auto-merging PR #${PR_NUM} (${MERGE_FLAG})..."
           gh pr merge "$PR_NUM" --repo "$REPO" "$MERGE_FLAG" "${EXTRA_ARGS[@]}"
+
+          # Safety net: close any linked issues still open after merge
+          if [ -n "$CLOSE_ISSUES" ]; then
+            for ISSUE_NUM in $CLOSE_ISSUES; do
+              ISSUE_STATE="$(gh issue view "$ISSUE_NUM" --repo "$REPO" --json state --jq '.state' 2>/dev/null || echo 'MISSING')"
+              if [ "$ISSUE_STATE" = "OPEN" ]; then
+                echo "Closing linked issue #${ISSUE_NUM} (PR #${PR_NUM} merged)..."
+                gh issue close "$ISSUE_NUM" --repo "$REPO" --comment "Auto-closed after PR #${PR_NUM} merged into main."
+              else
+                echo "Issue #${ISSUE_NUM} state is ${ISSUE_STATE} — no action needed."
+              fi
+            done
+          fi
 
           # GITHUB_TOKEN merges do not trigger push/workflow_run events on main,
           # so explicitly dispatch deploy.yml on main after merge completes.
