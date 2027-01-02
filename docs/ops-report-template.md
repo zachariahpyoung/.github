@@ -8,12 +8,12 @@ Single source of truth for the consistent **6-band HTML layout** used across:
 > Changes under `docs/**` are ignored by CI (`paths-ignore`) and do not trigger builds or deploys.
 
 ## Output & Hub Rules
-- Save each dated report to:
-  `C:\tools\reports\scheduled\<agent-id>\<YYYY-MM-DD>.html`
+- Overwrite the single latest report file on every run:
+  `C:\tools\reports\scheduled\<agent-id>\index.html`
 - Include a self-contained HTML document (no external CDN dependencies, adaptive light/dark theme via `<meta name="color-scheme" content="light dark">` + CSS `light-dark()` + `@media (prefers-color-scheme: dark)` fallback).
 - Top bar must include a back link: `<a class="back-link" href="../../index.html">&larr; Master Reports Hub</a>`.
 - Update the matching `<article class="agent-card" data-agent-id="<agent-id>">` inside `#scheduled-grid` in `C:\tools\reports\index.html`:
-  - Update the `<h3><a href="./scheduled/<agent-id>/<YYYY-MM-DD>.html">...</a></h3>` link.
+  - Update the `<h3><a href="./scheduled/<agent-id>/index.html">...</a></h3>` link.
   - Update the status pill (`OK` → `status-ok`, `WARN` → `status-warn`, `ALERT` / `FAIL` → `status-critical`).
 
 ## Canonical 6-Band Layout (Top → Bottom)
